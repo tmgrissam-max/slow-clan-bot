@@ -312,12 +312,44 @@ async def postleaderboard(interaction: discord.Interaction):
 @app_commands.describe(message="The message the bot should send in this channel")
 async def say(interaction: discord.Interaction, message: str):
     if not is_officer(interaction):
-        return await interaction.response.send_message("Officers only.", ephemeral=True)
-    if not interaction.channel:
-        return await interaction.response.send_message("I couldn't find this channel.", ephemeral=True)
-    safe_message = discord.utils.escape_mentions(message)
-    await interaction.channel.send(safe_message)
-    await interaction.response.send_message("Your message has been posted.", ephemeral=True)
+        return await interaction.response.send_message(
+            "Officers only. You need Manage Server or Administrator permission.",
+            ephemeral=True
+        )
+    if not interaction.channel or not hasattr(interaction.channel, "send"):
+        return await interaction.response.send_message(
+            "I can't send messages in this channel type.",
+            ephemeral=True
+        )
+    if not message.strip():
+        return await interaction.response.send_message(
+            "Please enter a message to send.",
+            ephemeral=True
+        )
+    if len(message) > 2000:
+        return await interaction.response.send_message(
+            "Your message is too long. Discord messages must be 2,000 characters or fewer.",
+            ephemeral=True
+        )
+
+    # Acknowledge the slash command immediately so Discord does not time it out.
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        safe_message = discord.utils.escape_mentions(message)
+        await interaction.channel.send(safe_message)
+        await interaction.edit_original_response(content="Your message has been posted.")
+    except discord.Forbidden:
+        await interaction.edit_original_response(
+            content="I couldn't post that message. Give SLOW Clan Bot the View Channel and Send Messages permissions in this channel."
+        )
+    except discord.HTTPException as error:
+        await interaction.edit_original_response(
+            content=f"Discord couldn't send the message (HTTP error {error.status}). Check the bot's channel permissions and try again."
+        )
+    except Exception:
+        await interaction.edit_original_response(
+            content="Something went wrong while sending the message. Check Railway → Deployments → View Logs for the error."
+        )
 
 @bot.tree.command(name="activity", description="Record that you were active in the clan")
 async def activity(interaction: discord.Interaction):
