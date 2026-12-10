@@ -220,6 +220,21 @@ async def reject(interaction: discord.Interaction, report_id: int, reason: str =
         )
     await interaction.response.send_message(f"Rejected report **#{report_id}**.")
 
+
+@bot.tree.command(name="clearpending", description="Clear all reports waiting for officer review")
+async def clearpending(interaction: discord.Interaction):
+    if not is_officer(interaction):
+        return await interaction.response.send_message("Officers only.", ephemeral=True)
+    with db() as conn:
+        cur = conn.execute(
+            "UPDATE reports SET status='cleared', officer_id=?, officer_reason='Cleared by officer' WHERE status='pending'",
+            (interaction.user.id,)
+        )
+        cleared_count = cur.rowcount
+    await interaction.response.send_message(
+        f"Cleared **{cleared_count}** pending report(s). Approved reports and player points were not changed."
+    )
+
 @bot.tree.command(name="addpoints", description="Manually award points to a member")
 @app_commands.describe(member="Member receiving points", points="Number of points to award", reason="Reason for the award")
 async def addpoints(interaction: discord.Interaction, member: discord.Member, points: app_commands.Range[int, 1, 1000], reason: str):
@@ -232,14 +247,14 @@ async def addpoints(interaction: discord.Interaction, member: discord.Member, po
         )
     await interaction.response.send_message(f"Awarded **{points} point(s)** to {member.mention}.")
 
-@bot.tree.command(name="points", description="Check your lifetime clan points")
+@bot.tree.command(name="points", description="Check your Player Points")
 @app_commands.describe(member="Optional member to check")
 async def points_cmd(interaction: discord.Interaction, member: discord.Member = None):
     target = member or interaction.user
     total = total_points(target.id)
-    await interaction.response.send_message(f"**{target.display_name}** has **{total} lifetime point(s)**.")
+    await interaction.response.send_message(f"**{target.display_name}** has **{total} Player Point(s)**.")
 
-@bot.tree.command(name="leaderboard", description="Show the SLOW lifetime points leaderboard")
+@bot.tree.command(name="leaderboard", description="Show the Show the SLOW Player Points leaderboard")
 async def leaderboard(interaction: discord.Interaction):
     with db() as conn:
         rows = conn.execute(
@@ -253,7 +268,7 @@ async def leaderboard(interaction: discord.Interaction):
         f"**{i}.** {discord.utils.escape_markdown(r['username'])} — **{r['total']}**"
         for i, r in enumerate(rows, start=1)
     ]
-    await interaction.response.send_message("🏆 **SLOW Leaderboard**\n" + "\n".join(lines))
+    await interaction.response.send_message("🏆 **SLOW Player Points Leaderboard**\n" + "\n".join(lines))
 
 @bot.tree.command(name="activity", description="Record that you were active in the clan")
 async def activity(interaction: discord.Interaction):
