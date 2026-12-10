@@ -247,6 +247,24 @@ async def addpoints(interaction: discord.Interaction, member: discord.Member, po
         )
     await interaction.response.send_message(f"Awarded **{points} point(s)** to {member.mention}.")
 
+@bot.tree.command(name="removepoints", description="Remove Player Points from a member")
+@app_commands.describe(member="Member", points="Number of points to remove", reason="Required reason")
+async def removepoints(interaction: discord.Interaction, member: discord.Member, points: app_commands.Range[int, 1, 100000], reason: str):
+    if not is_officer(interaction):
+        return await interaction.response.send_message("Officers only.", ephemeral=True)
+    reason = reason.strip()
+    if not reason:
+        return await interaction.response.send_message("A reason is required.", ephemeral=True)
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO point_log (user_id, username, points, reason, officer_id) VALUES (?, ?, ?, ?, ?)",
+            (member.id, str(member), -int(points), f"POINTS REMOVED: {reason[:500]}", interaction.user.id)
+        )
+    balance = total_points(member.id)
+    await interaction.response.send_message(
+        f"Removed **{points} Player Points** from {member.mention}. Reason: {discord.utils.escape_markdown(reason)}. New balance: **{balance} Player Points**."
+    )
+
 @bot.tree.command(name="points", description="Check your Player Points")
 @app_commands.describe(member="Optional member to check")
 async def points_cmd(interaction: discord.Interaction, member: discord.Member = None):
@@ -269,6 +287,26 @@ async def leaderboard(interaction: discord.Interaction):
         for i, r in enumerate(rows, start=1)
     ]
     await interaction.response.send_message("🏆 **SLOW Player Points Leaderboard**\n" + "\n".join(lines))
+
+@bot.tree.command(name="postleaderboard", description="Post the Player Points leaderboard for everyone to see")
+async def postleaderboard(interaction: discord.Interaction):
+    if not is_officer(interaction):
+        return await interaction.response.send_message("Officers only.", ephemeral=True)
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT user_id, SUM(points) AS total FROM point_log GROUP BY user_id ORDER BY total DESC, user_id ASC"
+        ).fetchall()
+    lines = ["🏆 **SLOW Player Points Leaderboard**"]
+    if not rows:
+        lines.append("No player points have been recorded yet.")
+    else:
+        for rank, row in enumerate(rows, start=1):
+            lines.append(f"**{rank}.** <@{row['user_id']}> — **{int(row['total'])} Player Points**")
+    message = "\\n".join(lines)
+    if len(message) > 1900:
+        message = message[:1850] + "\\n… leaderboard shortened to fit Discord's message limit."
+    await interaction.channel.send(message)
+    await interaction.response.send_message("Leaderboard posted for everyone to see.", ephemeral=True)
 
 @bot.tree.command(name="activity", description="Record that you were active in the clan")
 async def activity(interaction: discord.Interaction):
