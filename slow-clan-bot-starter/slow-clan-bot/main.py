@@ -308,6 +308,17 @@ async def postleaderboard(interaction: discord.Interaction):
     await interaction.channel.send(message)
     await interaction.response.send_message("Leaderboard posted for everyone to see.", ephemeral=True)
 
+@bot.tree.command(name="say", description="Send a message as the SLOW bot")
+@app_commands.describe(message="The message the bot should send in this channel")
+async def say(interaction: discord.Interaction, message: str):
+    if not is_officer(interaction):
+        return await interaction.response.send_message("Officers only.", ephemeral=True)
+    if not interaction.channel:
+        return await interaction.response.send_message("I couldn't find this channel.", ephemeral=True)
+    safe_message = discord.utils.escape_mentions(message)
+    await interaction.channel.send(safe_message)
+    await interaction.response.send_message("Your message has been posted.", ephemeral=True)
+
 @bot.tree.command(name="activity", description="Record that you were active in the clan")
 async def activity(interaction: discord.Interaction):
     with db() as conn:
