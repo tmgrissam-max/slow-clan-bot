@@ -1,25 +1,20 @@
 import os
 import sqlite3
-from datetime import datetime, timezone
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-TOKEN = os.environ["DISCORD_TOKEN"]
-GUILD_ID = int(os.getenv("GUILD_ID", "0"))
-DB_PATH = os.getenv("DB_PATH", "slow_clan.db")
+TOKEN = os.getenv("DISCORD_TOKEN")
+GUILD_ID = os.getenv("GUILD_ID")
 
-REWARDS = {
-    "conflict": 2,
-    "defend": 2,
-    "raid": 2,
-    "sell_run": 1,
-}
-ACTIVITY_LABELS = {
-    "conflict": "Clan event / conflict participation",
-    "defend": "Help defend against a raid",
-    "raid": "Help raid an enemy base",
-    "sell_run": "Help with a sell run",
+DB_PATH = "slow_clan_bot.db"
+
+ACTIVITIES = {
+    "Clan Conflict": 2,
+    "Help Defend a Base": 2,
+    "Help Raid a Base": 2,
+    "Sell Run": 1,
+    "Other Activity": None,
 }
 
 def db():
@@ -30,181 +25,265 @@ def db():
 def init_db():
     with db() as conn:
         conn.execute("""
-            CREATE TABLE IF NOT EXISTS members (
-                user_id INTEGER PRIMARY KEY,
-                points INTEGER NOT NULL DEFAULT 0,
-                last_activity TEXT
-            )
-        """)
-        conn.execute("""
             CREATE TABLE IF NOT EXISTS reports (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
+                username TEXT NOT NULL,
                 activity TEXT NOT NULL,
+                event_name TEXT NOT NULL DEFAULT '',
                 details TEXT NOT NULL,
-                evidence TEXT,
-                points INTEGER NOT NULL,
                 status TEXT NOT NULL DEFAULT 'pending',
-                submitted_at TEXT NOT NULL,
-                reviewed_by INTEGER,
-                reviewed_at TEXT
+                points INTEGER NOT NULL DEFAULT 0,
+                officer_id INTEGER,
+                officer_reason TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS point_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
-                delta INTEGER NOT NULL,
+                username TEXT NOT NULL,
+                points INTEGER NOT NULL,
                 reason TEXT NOT NULL,
-                actor_id INTEGER,
-                created_at TEXT NOT NULL
+                officer_id INTEGER,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
-
-def ensure_member(conn, user_id):
-    conn.execute("INSERT OR IGNORE INTO members(user_id) VALUES (?)", (user_id,))
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS activity_log (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT NOT NULL,
+                last_activity TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        # Migrate older databases without deleting existing reports or points.
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(reports)")}
+        if "event_name" not in columns:
+            conn.execute("ALTER TABLE reports ADD COLUMN event_name TEXT NOT NULL DEFAULT ''")
+        if "officer_reason" not in columns:
+            conn.execute("ALTER TABLE reports ADD COLUMN officer_reason TEXT")
 
 def is_officer(interaction: discord.Interaction) -> bool:
-    return interaction.user.guild_permissions.manage_guild or interaction.user.guild_permissions.administrator
+    perms = interaction.user.guild_permissions
+    return perms.manage_guild or perms.administrator
 
-class SlowBot(commands.Bot):
-    async def setup_hook(self):
-        init_db()
-        if GUILD_ID:
-            guild = discord.Object(id=GUILD_ID)
-            self.tree.copy_global_to(guild=guild)
-            await self.tree.sync(guild=guild)
-        else:
-            await self.tree.sync()
+def total_points(user_id: int) -> int:
+    with db() as conn:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(points), 0) AS total FROM point_log WHERE user_id=?",
+            (user_id,)
+        ).fetchone()
+        return int(row["total"])
 
 intents = discord.Intents.default()
-bot = SlowBot(command_prefix="!", intents=intents)
+bot = commands.Bot(command_prefix="!", intents=intents)
 
 @bot.event
 async def on_ready():
+    try:
+        if GUILD_ID:
+            guild = discord.Object(id=int(GUILD_ID))
+            bot.tree.copy_global_to(guild=guild)
+            synced = await bot.tree.sync(guild=guild)
+            print(f"Synced {len(synced)} commands to guild {GUILD_ID}")
+        else:
+            synced = await bot.tree.sync()
+            print(f"Synced {len(synced)} global commands")
+    except Exception as exc:
+        print(f"Command sync failed: {exc}")
     print(f"SLOW Clan Bot online as {bot.user}")
 
-@bot.tree.command(name="points", description="View your SLOW lifetime points.")
-async def points(interaction: discord.Interaction, member: discord.Member = None):
-    target = member or interaction.user
-    with db() as conn:
-        ensure_member(conn, target.id)
-        row = conn.execute("SELECT points FROM members WHERE user_id=?", (target.id,)).fetchone()
-    await interaction.response.send_message(
-        f"🏆 **{target.display_name}** has **{row['points']} lifetime points**.",
-        ephemeral=True
-    )
-
-@bot.tree.command(name="leaderboard", description="Show the SLOW lifetime points leaderboard.")
-async def leaderboard(interaction: discord.Interaction):
-    with db() as conn:
-        rows = conn.execute(
-            "SELECT user_id, points FROM members ORDER BY points DESC, user_id ASC LIMIT 10"
-        ).fetchall()
-    if not rows:
-        return await interaction.response.send_message("No points have been awarded yet.")
-    lines = []
-    for i, row in enumerate(rows, 1):
-        user = interaction.guild.get_member(row["user_id"]) if interaction.guild else None
-        name = user.display_name if user else f"User {row['user_id']}"
-        lines.append(f"**{i}.** {name} — **{row['points']} pts**")
-    await interaction.response.send_message("🏆 **SLOW CLAN LEADERBOARD**\n" + "\n".join(lines))
-
-@bot.tree.command(name="report", description="Submit a SLOW activity report for officer approval.")
+@bot.tree.command(name="report", description="Submit a clan activity report for officer review")
 @app_commands.choices(activity=[
-    app_commands.Choice(name="Clan event / conflict (+2)", value="conflict"),
-    app_commands.Choice(name="Help defend against a raid (+2)", value="defend"),
-    app_commands.Choice(name="Help raid an enemy base (+2)", value="raid"),
-    app_commands.Choice(name="Help with a sell run (+1)", value="sell_run"),
+    app_commands.Choice(name="Clan Conflict (+2)", value="Clan Conflict"),
+    app_commands.Choice(name="Help Defend a Base (+2)", value="Help Defend a Base"),
+    app_commands.Choice(name="Help Raid a Base (+2)", value="Help Raid a Base"),
+    app_commands.Choice(name="Sell Run (+1)", value="Sell Run"),
+    app_commands.Choice(name="Other Activity (officer decides)", value="Other Activity"),
 ])
-async def report(interaction: discord.Interaction, activity: app_commands.Choice[str],
-                 details: str, evidence: str = ""):
-    if len(details) > 500 or len(evidence) > 500:
-        return await interaction.response.send_message("Keep details and evidence links under 500 characters.", ephemeral=True)
-    now = datetime.now(timezone.utc).isoformat()
+@app_commands.describe(
+    activity="Choose the activity you took part in",
+    event_name="Name of the event or activity",
+    details="Describe what you did"
+)
+async def report(
+    interaction: discord.Interaction,
+    activity: app_commands.Choice[str],
+    event_name: str,
+    details: str
+):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in the SLOW Discord server.", ephemeral=True)
     with db() as conn:
-        ensure_member(conn, interaction.user.id)
         cur = conn.execute(
-            """INSERT INTO reports(user_id, activity, details, evidence, points, submitted_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (interaction.user.id, activity.value, details, evidence, REWARDS[activity.value], now)
+            """INSERT INTO reports (user_id, username, activity, event_name, details)
+               VALUES (?, ?, ?, ?, ?)""",
+            (interaction.user.id, str(interaction.user), activity.value,
+             event_name[:100], details[:1000])
         )
         report_id = cur.lastrowid
     await interaction.response.send_message(
-        f"📋 Report **#{report_id}** submitted: **{ACTIVITY_LABELS[activity.value]}** "
-        f"({REWARDS[activity.value]} pts requested). An officer must approve it.",
+        f"Your report **#{report_id}** has been submitted for officer review. No points are added until an officer approves it.",
         ephemeral=True
     )
 
-@bot.tree.command(name="pending", description="List pending SLOW activity reports (officers only).")
+@bot.tree.command(name="pending", description="View reports waiting for officer review")
 async def pending(interaction: discord.Interaction):
     if not is_officer(interaction):
-        return await interaction.response.send_message("Officer permission required (Manage Server).", ephemeral=True)
+        return await interaction.response.send_message("Officers only.", ephemeral=True)
     with db() as conn:
         rows = conn.execute(
-            "SELECT * FROM reports WHERE status='pending' ORDER BY submitted_at ASC LIMIT 15"
+            "SELECT * FROM reports WHERE status='pending' ORDER BY id ASC LIMIT 15"
         ).fetchall()
     if not rows:
         return await interaction.response.send_message("There are no pending reports.", ephemeral=True)
     lines = []
     for r in rows:
-        label = ACTIVITY_LABELS.get(r["activity"], r["activity"])
-        lines.append(f"**#{r['id']}** <@{r['user_id']}> — {label} (+{r['points']})\n"
-                     f"Details: {r['details']}\nEvidence: {r['evidence'] or 'Not supplied'}")
+        lines.append(
+            f"**#{r['id']} — {discord.utils.escape_markdown(r['username'])}**\n"
+            f"Activity: {r['activity']} | Event: {r['event_name'] or 'Not provided'}\n"
+            f"What they did: {r['details']}"
+        )
     await interaction.response.send_message("\n\n".join(lines), ephemeral=True)
 
-async def review_report(interaction: discord.Interaction, report_id: int, approve: bool):
+@bot.tree.command(name="approve", description="Approve a report and award points")
+@app_commands.describe(
+    report_id="The report number shown by /pending",
+    custom_points="Required only for Other Activity; choose how many points to award",
+    reason="Required only for Other Activity; explain the custom award"
+)
+async def approve(
+    interaction: discord.Interaction,
+    report_id: int,
+    custom_points: int = None,
+    reason: str = None
+):
     if not is_officer(interaction):
-        return await interaction.response.send_message("Officer permission required (Manage Server).", ephemeral=True)
-    now = datetime.now(timezone.utc).isoformat()
+        return await interaction.response.send_message("Officers only.", ephemeral=True)
     with db() as conn:
-        row = conn.execute("SELECT * FROM reports WHERE id=?", (report_id,)).fetchone()
-        if not row:
+        r = conn.execute("SELECT * FROM reports WHERE id=?", (report_id,)).fetchone()
+        if not r:
             return await interaction.response.send_message("Report not found.", ephemeral=True)
-        if row["status"] != "pending":
+        if r["status"] != "pending":
             return await interaction.response.send_message("That report has already been reviewed.", ephemeral=True)
-        status = "approved" if approve else "rejected"
+
+        if r["activity"] == "Other Activity":
+            if custom_points is None or not reason or not reason.strip():
+                return await interaction.response.send_message(
+                    "For Other Activity, provide both `custom_points` and `reason`.",
+                    ephemeral=True
+                )
+            if custom_points < 0 or custom_points > 1000:
+                return await interaction.response.send_message("Custom points must be between 0 and 1000.", ephemeral=True)
+            points = custom_points
+            award_reason = f"Other Activity — {reason.strip()}"
+        else:
+            points = ACTIVITIES.get(r["activity"])
+            if points is None:
+                return await interaction.response.send_message("This activity needs officer point review.", ephemeral=True)
+            if custom_points is not None or reason:
+                return await interaction.response.send_message(
+                    "This activity has a fixed point value. Do not enter custom points or a reason.",
+                    ephemeral=True
+                )
+            award_reason = f"{r['activity']} — {r['event_name']}"
+
         conn.execute(
-            "UPDATE reports SET status=?, reviewed_by=?, reviewed_at=? WHERE id=?",
-            (status, interaction.user.id, now, report_id)
+            """UPDATE reports SET status='approved', points=?, officer_id=?, officer_reason=?
+               WHERE id=?""",
+            (points, interaction.user.id, award_reason, report_id)
         )
-        if approve:
-            ensure_member(conn, row["user_id"])
-            conn.execute("UPDATE members SET points=points+?, last_activity=? WHERE user_id=?",
-                         (row["points"], now, row["user_id"]))
+        if points > 0:
             conn.execute(
-                "INSERT INTO point_log(user_id, delta, reason, actor_id, created_at) VALUES (?, ?, ?, ?, ?)",
-                (row["user_id"], row["points"], f"Approved report #{report_id}: {ACTIVITY_LABELS[row['activity']]}", interaction.user.id, now)
+                "INSERT INTO point_log (user_id, username, points, reason, officer_id) VALUES (?, ?, ?, ?, ?)",
+                (r["user_id"], r["username"], points, award_reason, interaction.user.id)
             )
-    result = "approved and points awarded" if approve else "rejected; no points awarded"
-    await interaction.response.send_message(f"Report **#{report_id}** {result}.", ephemeral=True)
+    await interaction.response.send_message(
+        f"Approved report **#{report_id}** for **{points} point(s)**."
+    )
 
-@bot.tree.command(name="approve", description="Approve a pending activity report (officers only).")
-async def approve(interaction: discord.Interaction, report_id: int):
-    await review_report(interaction, report_id, True)
-
-@bot.tree.command(name="reject", description="Reject a pending activity report (officers only).")
-async def reject(interaction: discord.Interaction, report_id: int):
-    await review_report(interaction, report_id, False)
-
-@bot.tree.command(name="addpoints", description="Manually award points (officers only).")
-async def addpoints(interaction: discord.Interaction, member: discord.Member, amount: app_commands.Range[int, 1, 1000], reason: str):
+@bot.tree.command(name="reject", description="Reject a submitted activity report")
+@app_commands.describe(report_id="The report number shown by /pending", reason="Why the report was rejected")
+async def reject(interaction: discord.Interaction, report_id: int, reason: str = "No reason provided"):
     if not is_officer(interaction):
-        return await interaction.response.send_message("Officer permission required (Manage Server).", ephemeral=True)
-    now = datetime.now(timezone.utc).isoformat()
+        return await interaction.response.send_message("Officers only.", ephemeral=True)
     with db() as conn:
-        ensure_member(conn, member.id)
-        conn.execute("UPDATE members SET points=points+?, last_activity=? WHERE user_id=?", (amount, now, member.id))
-        conn.execute("INSERT INTO point_log(user_id, delta, reason, actor_id, created_at) VALUES (?, ?, ?, ?, ?)",
-                     (member.id, amount, reason[:300], interaction.user.id, now))
-    await interaction.response.send_message(f"Awarded **{amount}** points to {member.mention}.", ephemeral=True)
+        r = conn.execute("SELECT * FROM reports WHERE id=?", (report_id,)).fetchone()
+        if not r:
+            return await interaction.response.send_message("Report not found.", ephemeral=True)
+        if r["status"] != "pending":
+            return await interaction.response.send_message("That report has already been reviewed.", ephemeral=True)
+        conn.execute(
+            "UPDATE reports SET status='rejected', officer_id=?, officer_reason=? WHERE id=?",
+            (interaction.user.id, reason[:500], report_id)
+        )
+    await interaction.response.send_message(f"Rejected report **#{report_id}**.")
 
-@bot.tree.command(name="activity", description="Record that you are active today (does not award points).")
+
+@bot.tree.command(name="clearpending", description="Clear all reports waiting for officer review")
+async def clearpending(interaction: discord.Interaction):
+    if not is_officer(interaction):
+        return await interaction.response.send_message("Officers only.", ephemeral=True)
+    with db() as conn:
+        cur = conn.execute(
+            "UPDATE reports SET status='cleared', officer_id=?, officer_reason='Cleared by officer' WHERE status='pending'",
+            (interaction.user.id,)
+        )
+        cleared_count = cur.rowcount
+    await interaction.response.send_message(
+        f"Cleared **{cleared_count}** pending report(s). Approved reports and player points were not changed."
+    )
+
+@bot.tree.command(name="addpoints", description="Manually award points to a member")
+@app_commands.describe(member="Member receiving points", points="Number of points to award", reason="Reason for the award")
+async def addpoints(interaction: discord.Interaction, member: discord.Member, points: app_commands.Range[int, 1, 1000], reason: str):
+    if not is_officer(interaction):
+        return await interaction.response.send_message("Officers only.", ephemeral=True)
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO point_log (user_id, username, points, reason, officer_id) VALUES (?, ?, ?, ?, ?)",
+            (member.id, str(member), points, reason[:500], interaction.user.id)
+        )
+    await interaction.response.send_message(f"Awarded **{points} point(s)** to {member.mention}.")
+
+@bot.tree.command(name="points", description="Check your Player Points")
+@app_commands.describe(member="Optional member to check")
+async def points_cmd(interaction: discord.Interaction, member: discord.Member = None):
+    target = member or interaction.user
+    total = total_points(target.id)
+    await interaction.response.send_message(f"**{target.display_name}** has **{total} Player Point(s)**.")
+
+@bot.tree.command(name="leaderboard", description="Show the Show the SLOW Player Points leaderboard")
+async def leaderboard(interaction: discord.Interaction):
+    with db() as conn:
+        rows = conn.execute(
+            """SELECT user_id, username, SUM(points) AS total
+               FROM point_log GROUP BY user_id, username
+               ORDER BY total DESC LIMIT 10"""
+        ).fetchall()
+    if not rows:
+        return await interaction.response.send_message("No points have been awarded yet.")
+    lines = [
+        f"**{i}.** {discord.utils.escape_markdown(r['username'])} — **{r['total']}**"
+        for i, r in enumerate(rows, start=1)
+    ]
+    await interaction.response.send_message("🏆 **SLOW Player Points Leaderboard**\n" + "\n".join(lines))
+
+@bot.tree.command(name="activity", description="Record that you were active in the clan")
 async def activity(interaction: discord.Interaction):
-    now = datetime.now(timezone.utc).isoformat()
     with db() as conn:
-        ensure_member(conn, interaction.user.id)
-        conn.execute("UPDATE members SET last_activity=? WHERE user_id=?", (now, interaction.user.id))
-    await interaction.response.send_message("✅ Your activity check-in is recorded. This does not award points.", ephemeral=True)
+        conn.execute(
+            """INSERT INTO activity_log (user_id, username, last_activity)
+               VALUES (?, ?, CURRENT_TIMESTAMP)
+               ON CONFLICT(user_id) DO UPDATE SET
+               username=excluded.username, last_activity=CURRENT_TIMESTAMP""",
+            (interaction.user.id, str(interaction.user))
+        )
+    await interaction.response.send_message("Your activity has been recorded.", ephemeral=True)
 
-bot.run(TOKEN)
+if __name__ == "__main__":
+    if not TOKEN:
+        raise RuntimeError("DISCORD_TOKEN is missing. Add it in Railway Variables.")
+    init_db()
+    bot.run(TOKEN)
